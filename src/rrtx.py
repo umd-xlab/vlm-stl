@@ -185,6 +185,9 @@ class RRTXPlanner:
         self.queue: list[tuple[tuple[float, float], int, RRTXNode]] = []
         self.queue_counter = 0
         self.rng = random.Random(config.seed)
+        self._validity_cache: dict[tuple[Point, Point], bool] = {}
+        self._cost_cache: dict[tuple[Point, Point], float] = {}
+        self.edge_penalties: dict[tuple[Point, Point], float] = {}
 
     @classmethod
     def from_grid_costmap(
@@ -227,7 +230,9 @@ class RRTXPlanner:
             sample = self.sample(start)
             nearest = self.nearest(sample)
             candidate_point = self.steer(nearest.point, sample)
-            if not self.in_bounds(candidate_point) or not self.collision_function(nearest.point, candidate_point):
+            if candidate_point == nearest.point:
+                continue
+            if not self.in_bounds(candidate_point) or not self._edge_valid(nearest.point, candidate_point):
                 continue
             candidate = RRTXNode(candidate_point)
             near_nodes = self.near(candidate.point)
@@ -257,6 +262,9 @@ class RRTXPlanner:
         if self.config.seed is not None:
             self.rng.seed(self.config.seed)
         self.queue.clear()
+        self.edge_penalties.clear()
+        self._validity_cache.clear()
+        self._cost_cache.clear()
         self.queue_counter = 0
         self.start = RRTXNode(start)
         self.goal = RRTXNode(goal, cost_to_come=0.0, lmc=0.0, edge_cost=0.0)
@@ -277,17 +285,60 @@ class RRTXPlanner:
         Returns:
             Updated waypoint list. Empty if the goal is disconnected.
         """
+        self._validity_cache.clear()
+        self._cost_cache.clear()
         if cost_function is not None:
             self.cost_function = cost_function
         if collision_function is not None:
             self.collision_function = collision_function
+        # Cost-increase cascade before the decrease/rewiring cascade. Retain all
+        # graph vertices/edges; only invalidate the affected shortest-path subtree.
+        # Otte/Frazzoli IJRR, Algorithms 8-10 (epsilon=0, fixed-radius 2D graph):
+        # https://ottelab.com/html_stuff/pdf_files/Otte.Frazzoli.IJRR15.pdf
         affected = self.affected_nodes(changed_region)
-        for node in affected:
-            self.verify_orphan(node)
+        roots = [node for node in affected if node.parent is not None and (
+            not self._edge_valid(node.parent.point, node.point)
+            or self.transition_cost(node.parent.point, node.point) > node.edge_cost
+        )]
+        self._invalidate_descendants(roots)
+        for node in self.nodes:
             self.update_lmc(node)
             self.enqueue_if_inconsistent(node)
         self.reduce_inconsistency()
         return self.get_path()
+
+    def penalize_edges(self, edges: Iterable[tuple[Point, Point]], penalty: float) -> list[Point]:
+        """Apply finite application feedback, then repair the retained graph.
+
+        Penalty selection/localization is NOT part of RRT-X or a representation
+        of temporal robustness. Collision constraints remain independently hard.
+        """
+        if not math.isfinite(penalty) or penalty <= 0:
+            raise ValueError("edge penalty must be finite and positive")
+        for a, b in set(tuple(sorted(edge)) for edge in edges):
+            key = (a, b)
+            value = self.edge_penalties.get(key, 0.0) + penalty
+            if not math.isfinite(value):
+                raise ValueError("accumulated edge penalty must be finite")
+            self.edge_penalties[key] = value
+        return self.update_environment()
+
+    def _invalidate_descendants(self, roots: Iterable[RRTXNode]) -> None:
+        orphans = set()
+        pending = list(roots)
+        while pending:
+            node = pending.pop()
+            if node in orphans or node is self.goal:
+                continue
+            orphans.add(node)
+            pending.extend(node.children)
+        for node in orphans:
+            self.make_parent(node, None, commit=False)
+            node.cost_to_come = node.lmc = node.edge_cost = math.inf
+            node.blocked = True
+        # Discard stale priorities; boundary neighbors seed reconnection only
+        # after every orphan's old cost has been invalidated.
+        self.queue.clear()
 
     def sample(self, target: Point) -> Point:
         """Draw a random sample, sometimes biasing directly toward the target.
@@ -376,7 +427,7 @@ class RRTXPlanner:
         for candidate in candidates:
             if candidate is node or candidate.cost_to_come == math.inf:
                 continue
-            if not self.collision_function(candidate.point, node.point):
+            if not self._edge_valid(candidate.point, node.point):
                 continue
             edge_cost = self.transition_cost(candidate.point, node.point)
             candidate_cost = candidate.cost_to_come + edge_cost
@@ -386,7 +437,7 @@ class RRTXPlanner:
                 best_edge_cost = edge_cost
         return best_parent, best_lmc, best_edge_cost
 
-    def make_parent(self, child: RRTXNode, parent: RRTXNode | None) -> None:
+    def make_parent(self, child: RRTXNode, parent: RRTXNode | None, *, commit: bool = True) -> None:
         """Attach child to parent and update tree costs.
 
         Inputs:
@@ -399,8 +450,10 @@ class RRTXPlanner:
         if parent is not None:
             parent.children.add(child)
             child.edge_cost = self.transition_cost(parent.point, child.point)
-            child.cost_to_come = parent.cost_to_come + child.edge_cost
-            child.lmc = child.cost_to_come
+            child.lmc = parent.cost_to_come + child.edge_cost
+            child.blocked = False
+            if commit:
+                child.cost_to_come = child.lmc
 
     def rewire_neighbors(self, node: RRTXNode, near_nodes: Iterable[RRTXNode]) -> None:
         """Try to improve nearby nodes by routing them through a new node.
@@ -410,14 +463,14 @@ class RRTXPlanner:
             near_nodes: Nearby candidate nodes to rewire.
         """
         for other in near_nodes:
-            if other is node or other is self.goal or other.blocked:
+            if other is node or other is self.goal:
                 continue
-            if not self.collision_function(node.point, other.point):
+            if not self._edge_valid(node.point, other.point):
                 continue
             edge_cost = self.transition_cost(node.point, other.point)
             candidate_lmc = node.cost_to_come + edge_cost
             if candidate_lmc < other.lmc:
-                self.make_parent(other, node)
+                self.make_parent(other, node, commit=False)
                 self.enqueue_if_inconsistent(other)
 
     def verify_orphan(self, node: RRTXNode) -> None:
@@ -428,18 +481,10 @@ class RRTXPlanner:
         """
         if node.parent is None:
             return
-        if self.collision_function(node.parent.point, node.point):
+        if self._edge_valid(node.parent.point, node.point):
             node.blocked = False
             return
-        old_parent = node.parent
-        old_parent.children.discard(node)
-        node.parent = None
-        node.cost_to_come = math.inf
-        node.lmc = math.inf
-        node.edge_cost = math.inf
-        node.blocked = True
-        for child in list(node.children):
-            self.verify_orphan(child)
+        self._invalidate_descendants([node])
 
     def update_lmc(self, node: RRTXNode) -> None:
         """Recompute a node's one-step lookahead cost from valid neighbors.
@@ -456,7 +501,7 @@ class RRTXPlanner:
         for neighbor in node.neighbors:
             if neighbor.cost_to_come == math.inf:
                 continue
-            if not self.collision_function(neighbor.point, node.point):
+            if not self._edge_valid(neighbor.point, node.point):
                 continue
             edge_cost = self.transition_cost(neighbor.point, node.point)
             candidate_lmc = neighbor.cost_to_come + edge_cost
@@ -464,11 +509,9 @@ class RRTXPlanner:
                 best_parent = neighbor
                 best_lmc = candidate_lmc
                 best_edge_cost = edge_cost
-        if best_parent is not None and best_lmc < node.cost_to_come:
-            self.make_parent(node, best_parent)
-        else:
-            node.lmc = best_lmc
-            node.edge_cost = best_edge_cost
+        self.make_parent(node, best_parent, commit=False)
+        node.lmc = best_lmc
+        node.edge_cost = best_edge_cost
 
     def enqueue_if_inconsistent(self, node: RRTXNode) -> None:
         """Put a node in the repair queue if cost_to_come and lmc disagree.
@@ -489,6 +532,11 @@ class RRTXPlanner:
                 continue
             if node.lmc < node.cost_to_come:
                 node.cost_to_come = node.lmc
+                # RRT-X's decrease cascade relaxes outgoing neighbor links;
+                # recomputing every neighbor's entire neighborhood here would
+                # turn each queue pop into quadratic work in graph degree.
+                self.rewire_neighbors(node, node.neighbors)
+                continue
             else:
                 node.cost_to_come = math.inf
                 self.update_lmc(node)
@@ -514,13 +562,13 @@ class RRTXPlanner:
         Inputs:
             node: Candidate node within goal_radius of the start.
         """
-        if self.start is None or not self.collision_function(node.point, self.start.point):
+        if self.start is None or not self._edge_valid(node.point, self.start.point):
             return
         self.start.neighbors.add(node)
         node.neighbors.add(self.start)
         edge_cost = self.transition_cost(node.point, self.start.point)
         if node.cost_to_come + edge_cost < self.start.lmc:
-            self.make_parent(self.start, node)
+            self.make_parent(self.start, node, commit=False)
             self.enqueue_if_inconsistent(self.start)
 
     def affected_nodes(self, region: tuple[float, float, float, float] | None) -> list[RRTXNode]:
@@ -541,6 +589,14 @@ class RRTXPlanner:
         ymax += padding
         return [node for node in self.nodes if xmin <= node.point[0] <= xmax and ymin <= node.point[1] <= ymax]
 
+    def _edge_valid(self, start: Point, end: Point) -> bool:
+        # Rewiring revisits the same edges many times. Cache geometry checks only
+        # within one environment version; update_environment/reset invalidate it.
+        key = (start, end)
+        if key not in self._validity_cache:
+            self._validity_cache[key] = self.collision_function(start, end)
+        return self._validity_cache[key]
+
     def transition_cost(self, start: Point, end: Point) -> float:
         """Compute edge traversal cost.
 
@@ -550,9 +606,15 @@ class RRTXPlanner:
         Returns:
             Euclidean edge length scaled by midpoint map/semantic cost.
         """
+        key = tuple(sorted((start, end)))
+        if key in self._cost_cache:
+            return self._cost_cache[key]
         distance = euclidean(start, end)
         midpoint = ((start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5)
-        return distance * (1.0 + max(0.0, self.cost_function(midpoint)))
+        cost = (distance * (1.0 + max(0.0, self.cost_function(midpoint)))
+                + self.edge_penalties.get(key, 0.0))
+        self._cost_cache[key] = cost
+        return cost
 
     def get_path(self) -> list[Point]:
         """Read the current best path by following start parent links toward the goal-root.

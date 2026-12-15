@@ -9,7 +9,7 @@ know how RRT-X is loaded, how costmaps are adapted, or whether a fallback was
 used.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import time
 import importlib.util
@@ -258,6 +258,9 @@ class PlannerResult:
 # - If renaming/replacing this adapter, update its imports and construction in
 #   planning_node.py, offline_demo.py, and planner tests. The demo also imports
 #   RRT-X's GridCostmap directly for validation/RTA; review that dependency too.
+# - Replace repair_route()'s backend penalty/update hook if switching planners;
+#   retain an explicit graph/session if incremental repair is supported. A fresh
+#   plan is not equivalent to repairing the retained graph.
 #   RobotState should continue to hold observations/state, never planned routes.
 
 
@@ -279,6 +282,8 @@ class RRTPlanner:
         """
         self.settings = settings or PlannerSettings()
         self._rrtx_module = None
+        self._backend = None
+        self._last_result = None
 
     def plan(
         self,
@@ -321,6 +326,8 @@ class RRTPlanner:
         goal_tolerance_m: float = 0.75,
     ) -> PlannerResult:
         """Plan and return a typed result without hiding planner failures."""
+        self._backend = None
+        self._last_result = None
         start_time = time.perf_counter()
         try:
             start = robot_state.planner_start()
@@ -375,12 +382,56 @@ class RRTPlanner:
             status = PlannerStatus.NO_PATH
             message = "RRT-X returned no usable waypoints"
 
-        return PlannerResult(
+        result = PlannerResult(
             route, status, message, time.perf_counter() - start_time,
             self.settings.seed, goal_tolerance_m, goal_error, goal_reached, frame_id,
             position_units, time_units, map_version, self.settings.origin,
             self.settings.resolution, self.settings.lethal_cost, fallback_used,
         )
+
+        self._last_result = result
+        return result
+
+    def repair_route(self, route: Route, failures: list[dict], *, penalty: float = 10.0) -> PlannerResult:
+        """One repair of the retained graph, with no resampling or reset.
+
+        Application policy: a failed waypoint implicates both adjacent route
+        edges. This is a local exploration heuristic, including for temporal
+        rules; the replacement must be evaluated by RTA again.
+        """
+        previous = self._last_result
+        if self._backend is None or previous is None or previous.route is not route or previous.fallback_used:
+            raise ValueError("repair requires the latest route from this planner's retained graph")
+        edges = set()
+        for failure in failures:
+            index = failure.get("waypoint_index")
+            if index is None:
+                continue
+            if not isinstance(index, int) or not 0 <= index < len(route.waypoints):
+                raise ValueError("RTA failure has an invalid waypoint index")
+            for i in (index - 1, index):
+                if 0 <= i < len(route.waypoints) - 1:
+                    edges.add((route.waypoints[i], route.waypoints[i + 1]))
+        if not edges:
+            raise ValueError("RTA failures do not identify repairable route edges")
+        started = time.perf_counter()
+        waypoints = self._remove_consecutive_duplicates(self._backend.penalize_edges(edges, penalty))
+        repaired = None
+        error = None
+        if waypoints:
+            repaired = route_from_waypoints(waypoints, costs={"distance": self._path_distance(waypoints)})
+            repaired.trajectory = [Pose2D(x, y) for x, y in waypoints]
+            repaired.metadata = dict(route.metadata, samples=self._trajectory_samples(waypoints),
+                                     repaired=True, penalized_edges=len(edges), edge_penalty=penalty)
+            repaired.costs["planner"] = self._backend.start.cost_to_come
+            error = math.dist(waypoints[-1], self._backend.goal.point)
+        result = replace(previous, route=repaired,
+                         status=PlannerStatus.SUCCESS if repaired else PlannerStatus.NO_PATH,
+                         message="Repaired retained RRT-X graph" if repaired else "No route after graph repair",
+                         planning_time_s=time.perf_counter() - started,
+                         goal_error_m=error, goal_reached=error is not None and error <= previous.goal_tolerance_m)
+        self._last_result = result
+        return result
 
     def _plan_with_rrtx(
         self,
@@ -423,15 +474,11 @@ class RRTPlanner:
             seed=self.settings.seed,
         )
         try:
-            waypoints = module.plan_rrtx(
-                start,
-                goal,
-                bounds,
-                costmap=costmap,
-                origin=self.settings.origin,
-                resolution=self.settings.resolution,
-                config=config,
-            )
+            self._backend = (module.RRTXPlanner(config) if costmap is None else
+                module.RRTXPlanner.from_grid_costmap(
+                    config, costmap, origin=self.settings.origin,
+                    resolution=self.settings.resolution, lethal_cost=self.settings.lethal_cost))
+            waypoints = self._backend.plan(start, goal)
         except Exception as error:
             return PlannerStatus.PLANNER_ERROR, [], f"RRT-X raised {type(error).__name__}: {error}"
         if not waypoints:
