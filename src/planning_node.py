@@ -9,6 +9,7 @@ from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 import math
 import numpy as np
 import os
+from pathlib import Path
 
 import cv2
 from cv_bridge import CvBridge, CvBridgeError
@@ -369,7 +370,7 @@ class VLM_STL_Planner(Node):
 
         #traj projection params
         # TODO: make a ros param
-        self.config_file = "config/tf.json"
+        self.config_file = str(Path(__file__).resolve().parents[1] / "config" / "tf.json")
         self.intrinsic_matrix, self.dist, self.T_cam_from_base = load_calibration(self.config_file)
 
         # self.Projection_Matrix = [[607.175048828125, 0.0, 322.55340576171875, 0.0], [0.0, 607.222900390625, 248.86021423339844, 0.0], [0.0, 0.0, 1.0, 0.0]] # realsense lidar camera L515

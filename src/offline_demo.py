@@ -6,34 +6,24 @@ import argparse
 import json
 from pathlib import Path
 import sys
-import csv
+import warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
 
-try:
-    from robot_state import Observation, Pose2D, RobotState
-    from rrt_planner import PlannerResult, PlannerSettings, PlannerStatus, RRTPlanner
-    from rta.config import RTAConfig
-    from rta.signal_generator import SignalGenerator
-    from rta.rta import RTA
-except ImportError:
-    from .robot_state import Observation, Pose2D, RobotState
-    from .rrt_planner import PlannerResult, PlannerSettings, PlannerStatus, RRTPlanner
+from planner_config import load_planner_config
+from robot_state import Observation, Pose2D, RobotState
+from rrt_planner import PlannerResult, PlannerSettings, PlannerStatus, RRTPlanner
+from rta.config import RTAConfig
+from rta.signal_generator import SignalGenerator
+from rta.rta import RTA
 
 # rrtx.py is intentionally loaded dynamically by the planner.
-import importlib.util
-
-_rrtx_spec = importlib.util.spec_from_file_location("rrtx", Path(__file__).with_name("rrtx.py"))
-if _rrtx_spec is None or _rrtx_spec.loader is None:
-    raise ImportError("Unable to load rrt-x.py")
-_rrtx_module = importlib.util.module_from_spec(_rrtx_spec)
-sys.modules[_rrtx_spec.name] = _rrtx_module
-_rrtx_spec.loader.exec_module(_rrtx_module)
-GridCostmap = _rrtx_module.GridCostmap
+from rrtx import GridCostmap
 
 
-COSTMAP_DIR = Path("sample/synthetic_costmaps")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+COSTMAP_DIR = REPO_ROOT / "sample" / "synthetic_costmaps"
 FRAME_ID = "map"
 POSITION_UNITS = "meters"
 TIME_UNITS = "seconds"
@@ -91,8 +81,17 @@ def _validate_route(result: PlannerResult, costmap: np.ndarray) -> None:
             raise ValueError(f"Route segment is not collision-free: {start} -> {end}")
 
 def _run_rta(route_trace, perception, grid_costmap, obj_hardx=None, obj_hardy=None):
-    CONFIG_PATH = Path(__file__).resolve().parent.parent / "tests" / "config.json"
-    config = RTAConfig.from_json(CONFIG_PATH)
+    config = RTAConfig.from_json(REPO_ROOT / "tests" / "config.json")
+    stl_rule_file = Path(config.stl_rule_file)
+    if not stl_rule_file.is_file():
+        stl_rule_file = REPO_ROOT / stl_rule_file
+        warnings.warn(
+            f"Updating stl_rule_file from {config.stl_rule_file!r} to {str(stl_rule_file)!r}.",
+            stacklevel=2,
+        )
+    config.stl_rule_file = str(stl_rule_file)
+    if config.logging_output_folder:
+        config.logging_output_folder = str(REPO_ROOT / config.logging_output_folder)
     p = SignalGenerator(route_trace, config.stl_rule_file, perception, grid_costmap, obj_hardx, obj_hardy)
     state_data = p.generate_signals()
     # state_data.to_csv("src/output/state_data.csv")
@@ -130,13 +129,12 @@ def save_top_down_plot(costmap: np.ndarray, result: PlannerResult, output_path: 
 
 
 def run_demo(
-    output_dir: str | Path = "src/output",
+    output_dir: str,
     config_path: str | Path | None = None,
 ) -> tuple[RobotState, PlannerResult, Path, Path]:
-    try:
-        from planner_config import load_planner_config
-    except ImportError:
-        from .planner_config import load_planner_config
+    import rclpy
+    from nav_msgs.msg import Odometry
+    from planning_node import VLM_STL_Planner
 
     config = load_planner_config(config_path)
     planning_config = config["planning_node"]
@@ -145,102 +143,86 @@ def run_demo(
     costs = config['perception_node']['class_costs']
     costmap = get_synthetic_costmap()
 
-    try:
-        import rclpy
-        from nav_msgs.msg import Odometry
-        try:
-            from planning_node import VLM_STL_Planner
-        except ImportError:
-            from .planning_node import VLM_STL_Planner
+    initialized_ros = not rclpy.ok()
+    if initialized_ros:
+        rclpy.init()
 
-        if not rclpy.ok():
-            rclpy.init()
+    node = None
+    try:
         node = VLM_STL_Planner(config=config, offline=True)
         print(f"Running offline demo with start={start}, goal={goal}, costmap shape={costmap.shape}")
+        node.perception_module.assign_test_maps(costmap, costs)
+
+        odom = Odometry()
+        odom.pose.pose.position.x = start[0]
+        odom.pose.pose.position.y = start[1]
+        odom.pose.pose.orientation.w = 1.0
+        node.assignOdomCoords(odom)
+        node.goal_to_odom_pose()
+        node.received_final_goal_odom = True
+        node.assignOdomCoords(odom)
+        node.create_robot_state_observation()
+        robot_state = node.robot_state
+
+        print("RobotState built successfully")
+
+        settings = PlannerSettings(
+            bounds=(0.0, 30.0, 0.0, 30.0),
+            origin=ORIGIN,
+            resolution=RESOLUTION_M,
+            lethal_cost=LETHAL_COST,
+            step_size=1.0,
+            neighbor_radius=2.5,
+            goal_radius=0.75,
+            collision_resolution=0.1,
+            max_iterations=6000,
+            seed=SEED,
+        )
+        result = RRTPlanner(settings).plan_result(
+            robot_state,
+            allow_fallback=False,
+            frame_id=FRAME_ID,
+            position_units=POSITION_UNITS,
+            time_units=TIME_UNITS,
+            map_version=MAP_VERSION,
+            goal_tolerance_m=GOAL_TOLERANCE_M,
+        )
+
+        MAX_REPAIRS = 1
+        route_trace = None
+        for _ in range(MAX_REPAIRS):
+            if result.route is None:
+                print("No Route to Process")
+                break
+
+            _validate_route(result, costmap)
+            route_trace = result.route.to_trace()
+
+            #TODO MAKE SURE THE COSTMAP IS UPDATED BEFORE PASSING THROUGH AGAIN
+            grid = GridCostmap(costmap, origin=ORIGIN, resolution=RESOLUTION_M, lethal_cost=LETHAL_COST) #Currently recreating it every time, move to top
+            # failures = _run_rta(route_trace, node.perception_module, grid, obj_hardx=10.1, obj_hardy=18.9)
+            failures = _run_rta(route_trace, node.perception_module, grid)
+            if not failures:
+                print("RTA Passed")
+                break
+
+            print(failures)
+
+            #Convert Failure Indices into map feedback
+            indices = [f['waypoint_index'] for f in failures]
+            failed_points = [route_trace["waypoints"][i] if i != None else 0 for i in indices]
+
+            #TODO: Kristy it seems like the tree stuff would go here?
+            #Repair Tree And Recreate Route
+            #Something with RRTXPlanner.update_environment()? (from rrtx.py)
+            #RRTPlanner can do a build_costmap with extra values?
+    finally:
         try:
-            node.perception_module.assign_test_maps(costmap, costs)
-
-            odom = Odometry()
-            odom.pose.pose.position.x = start[0]
-            odom.pose.pose.position.y = start[1]
-            odom.pose.pose.orientation.w = 1.0
-            node.assignOdomCoords(odom)
-            node.goal_to_odom_pose()
-            node.received_final_goal_odom = True
-            node.assignOdomCoords(odom)
-            node.create_robot_state_observation()
-            robot_state = node.robot_state
+            if node is not None:
+                node.destroy_node()
         finally:
-            node.destroy_node()
-            if rclpy.ok():
+            if initialized_ros and rclpy.ok():
                 rclpy.shutdown()
-                
-        print(f"RobotState built successfully")
-    except ModuleNotFoundError as error:
-        if error.name != "rclpy":
-            raise
-        observation = Observation(
-            timestamp=0.0,
-            top_down_costmap=costmap,
-            class_names=list(config["perception_node"]["class_names"]),
-            metadata={"frame_id": FRAME_ID, "map_version": MAP_VERSION},
-        )
-        robot_state = RobotState(
-            current_pose=Pose2D(*start),
-            goal_pose=Pose2D(*goal),
-            current_observation=observation,
-        )
-
-    settings = PlannerSettings(
-        bounds=(0.0, 30.0, 0.0, 30.0),
-        origin=ORIGIN,
-        resolution=RESOLUTION_M,
-        lethal_cost=LETHAL_COST,
-        step_size=1.0,
-        neighbor_radius=2.5,
-        goal_radius=0.75,
-        collision_resolution=0.1,
-        max_iterations=6000,
-        seed=SEED,
-    )
-    result = RRTPlanner(settings).plan_result(
-        robot_state,
-        allow_fallback=False,
-        frame_id=FRAME_ID,
-        position_units=POSITION_UNITS,
-        time_units=TIME_UNITS,
-        map_version=MAP_VERSION,
-        goal_tolerance_m=GOAL_TOLERANCE_M,
-    )
-
-    MAX_REPAIRS = 1
-    route_trace = None
-    for _ in range(MAX_REPAIRS):
-        if result.route is None:
-            print("No Route to Process")
-            break
-
-        _validate_route(result, costmap)
-        route_trace = result.route.to_trace()
-
-        #TODO MAKE SURE THE COSTMAP IS UPDATED BEFORE PASSING THROUGH AGAIN
-        grid = GridCostmap(costmap, origin=ORIGIN, resolution=RESOLUTION_M, lethal_cost=LETHAL_COST) #Currently recreating it every time, move to top
-        # failures = _run_rta(route_trace, node.perception_module, grid, obj_hardx=10.1, obj_hardy=18.9)
-        failures = _run_rta(route_trace, node.perception_module, grid)
-        if not failures:
-            print("RTA Passed")
-            break
-
-        print(failures)
-
-        #Convert Failure Indices into map feedback
-        indices = [f['waypoint_index'] for f in failures]
-        failed_points = [route_trace["waypoints"][i] if i != None else 0 for i in indices]
-
-        #TODO: Kristy it seems like the tree stuff would go here?
-        #Repair Tree And Recreate Route
-        #Something with RRTXPlanner.update_environment()? (from rrtx.py)
-        #RRTPlanner can do a build_costmap with extra values?
 
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -270,7 +252,7 @@ def run_demo(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", default="src/output")
+    parser.add_argument("--output-dir", default=str(REPO_ROOT / "src" / "output"))
     args = parser.parse_args()
     run_demo(args.output_dir)
 

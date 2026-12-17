@@ -38,10 +38,15 @@ pip install -r requirements.txt
 
 ### Run the Demo
 
-From the repository root, with the virtual environment activated, run:
+From the repository root, source the Humble setup and run the demo with uv.
 
 ```bash
-python offline_demo.py
+python src/offline_demo.py
+```
+or 
+```bash
+source /opt/ros/humble/setup.bash
+uv run python src/offline_demo.py
 ```
 
 The demo uses a deterministic synthetic costmap to test the planning pipeline without requiring a live robot. It prints planning and runtime assurance information to the terminal and generates the following artifacts in `src/output/`:
