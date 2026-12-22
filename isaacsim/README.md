@@ -19,3 +19,9 @@ The important detail with this installation is that IsaacSim 5.1 requires Python
 4. (Not recommended) Change the default Python version for Ubuntu 22.04 and build ROS2 Humble from source
   - Enforces compatibility and allows running without virtual environments or docker containers
   - Risk of breaking some Ubuntu packages that relied on Python 3.10
+
+## Running the PD controller with simulated time
+
+When running `src/pd_controller.py` with Isaac Sim, configure the ROS 2 bridge to publish `/clock` and append `--ros-args -p use_sim_time:=true` to the controller command. The controller uses the node's ROS clock for both its control timer and waypoint expiry. When simulation time pauses, both pause.
+
+If the controller stays running across a scenario restart and `/clock` moves backward, the next timer or waypoint callback clears the cached waypoint, publishes zero velocity, and logs a warning. Toggling `use_sim_time` also triggers that reset. Isaac Sim's **Isaac Read Simulation Time** node keeps time increasing across stop and play by default. Enable `resetOnStop` if the scenario should publish time starting at zero after each restart. [Isaac Sim simulation time documentation](https://docs.isaacsim.omniverse.nvidia.com/5.1.0/py/source/extensions/isaacsim.core.nodes/docs/ogn/OgnIsaacReadSimulationTime.html)

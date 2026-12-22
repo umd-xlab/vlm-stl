@@ -35,4 +35,5 @@ def load_planner_config(config_path: str | Path | None = None) -> dict[str, Any]
         if not isinstance(value, (list, tuple)) or len(value) != 2:
             raise ValueError(f"planning_node.{key} must contain two coordinates")
 
+    print(f"planner_config: Using planner config {path.resolve()}")
     return config

@@ -1,6 +1,12 @@
+from pathlib import Path
+import sys
+
 import numpy as np
 
-from src.offline_demo import (
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from offline_demo import (
     FRAME_ID,
     GOAL,
     LETHAL_COST,
@@ -13,7 +19,7 @@ from src.offline_demo import (
     get_synthetic_costmap,
     GridCostmap,
 )
-from src.rrt_planner import PlannerSettings, PlannerStatus, RRTPlanner
+from rrt_planner import PlannerSettings, PlannerStatus, RRTPlanner
 
 
 def planner_settings(seed=SEED):
@@ -32,6 +38,7 @@ def planner_settings(seed=SEED):
 
 
 def test_detour_route_is_valid_and_metadata_is_explicit():
+    """Verify the planner finds a collision-free detour and records its metadata."""
     state, costmap = build_demo_state()
     result = RRTPlanner(planner_settings()).plan_result(
         state,
@@ -76,7 +83,7 @@ def test_detour_route_is_valid_and_metadata_is_explicit():
 
 
 def test_fixed_seed_reproduces_route_geometry():
-    """Tests that using the same random seed produces the same route geometry."""
+    """Verify the same seed produces identical route waypoints."""
     first_state, _ = build_demo_state()
     second_state, _ = build_demo_state()
     first = RRTPlanner(planner_settings()).plan_result(first_state, allow_fallback=False)
@@ -89,8 +96,7 @@ def test_fixed_seed_reproduces_route_geometry():
 
 
 def test_blocked_map_returns_typed_no_path_without_fallback():
-    """Generating a fully blocked map with all lethal cost obstacles should
-    return a NO_PATH result without falling back to a straight line."""
+    """Verify a fully blocked map returns NO_PATH without a fallback route."""
     state, _ = build_demo_state()
     blocked = np.full((30, 30), LETHAL_COST, dtype=np.float64)
     state.current_observation.top_down_costmap = blocked
@@ -103,7 +109,7 @@ def test_blocked_map_returns_typed_no_path_without_fallback():
 
 
 def test_time_parameterized_samples_are_strictly_increasing():
-    """The time parameterization of the samples in the route should be strictly increasing."""
+    """Verify route samples advance in time and position and include the required fields."""
     state, _ = build_demo_state()
     result = RRTPlanner(planner_settings()).plan_result(state, allow_fallback=False)
 
@@ -119,7 +125,7 @@ def test_time_parameterized_samples_are_strictly_increasing():
 
 
 def test_path_length_matches_route_geometry():
-    """Test that the path length matches the route geometry."""
+    """Verify the reported route length equals the sum of waypoint segment lengths."""
     state, _ = build_demo_state()
     result = RRTPlanner(planner_settings()).plan_result(state, allow_fallback=False)
 
@@ -130,3 +136,12 @@ def test_path_length_matches_route_geometry():
     )
     assert result.route.costs["distance"] == geometry_length
     assert result.route.distance() == geometry_length
+
+
+if __name__ == "__main__":
+    test_detour_route_is_valid_and_metadata_is_explicit()
+    test_fixed_seed_reproduces_route_geometry()
+    test_blocked_map_returns_typed_no_path_without_fallback()
+    test_time_parameterized_samples_are_strictly_increasing()
+    test_path_length_matches_route_geometry()
+    print("RRT planner tests passed.")

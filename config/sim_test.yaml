@@ -1,0 +1,21 @@
+planning_node: 
+  demo_costmap: false
+  odom_topic: "/isaacsim/odom"
+  image_topic: "/isaacsim/camera/front/image_raw/compressed"
+  depth_image_topic: "/isaacsim/camera/front/depth/image_raw"
+  image_path: null
+  save_path: null
+  curr_loc : [2.5, 5.0]
+  goal_loc : [25.0, 25.0]
+
+  publish_outputs: true
+  vel_topic: "/isaacsim/cmd_vel"
+  frame_id: "map"
+  map_version: "synthetic-detour-v1"
+
+perception_node:
+  class_names: ["Road", "Sidewalk", "Stop sign", "Building", "Grass"]
+  class_costs: [1, 5, 20, 20, 10]
+
+  segmentation_model: "clipseg"
+  depth_model: "moge"

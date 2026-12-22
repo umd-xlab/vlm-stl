@@ -2,8 +2,10 @@
 turtle:
   max_v: 0.1 # m/s
   max_w: 0.2 # rad/s
+  lookahead_distance: 0.3 # m
   image_topic: "/turtle1/image_compressed"
-  waypoint_topic: "/turtle1/waypoint"
+  policy_waypoint_topic: "/turtle1/policy_waypoint"
+  steered_waypoint_topic: "/turtle1/steered_waypoint"
   reached_goal_topic: "/turtle1/topoplan/reached_goal"
   sampled_actions_topic: "/turtle1/sampled_actions"
   vel_topic: "/turtle1/cmd_vel"
@@ -11,14 +13,57 @@ turtle:
 ghost:
   max_v: 0.2 # m/s
   max_w: 0.3 # rad/s
+  lookahead_distance: 0.3 # m
   image_topic: "/camera/camera/color/image_raw/compressed"
 #  image_topic: "/camera/camera/color/image_raw"
-  waypoint_topic: "/ghost/waypoint"
+  odom_topic: "/odom_lidar"
+  policy_path_topic: "/ghost/policy_path"
+  steered_waypoint_topic: "/ghost/steered_waypoint"
   reached_goal_topic: "/ghost/topoplan/reached_goal"
   sampled_actions_topic: "/ghost/sampled_actions"
   vel_topic: "  /mcu/command/manual_twist"
   overlay_topic: "/ghost/path_overlay"
-  img_w: 1280
-  img_h: 720
-# observation rate fo the robot
+  robot_radius: 0.5
+husky:
+  max_v: 0.2 # m/s
+  max_w: 0.3 # rad/s
+  lookahead_distance: 0.3 # m
+  camera_calibration: "cam_matrix.json"
+  image_topic: "/camera/camera/color/image_raw/compressed"
+#  image_topic: "/argus/ar0234_front_left/image_raw"
+  waypoint_topic: "/husky/waypoint"
+  odom_topic: "/a200_0648/platform/odom/filtered"
+#  odom_topic: "/odom_lidar"
+  policy_path_topic: "/husky/policy_path"
+  steered_waypoint_topic: "/husky/steered_waypoint"
+  goal_topic: "/next_goal"
+  reached_goal_topic: "/husky/topoplan/reached_goal"
+  sampled_actions_topic: "/husky/sampled_actions"
+  vel_topic: "/a200_0648/cmd_vel"
+  overlay_topic: "/husky/path_overlay"
+  robot_radius: 1.0
+sim_nova:
+  max_v: 1.5 # m/s
+  max_w: 1.2 # rad/s
+  lookahead_distance: 1.0 # m
+  camera_calibration: "cam_matrix.json"
+  image_topic: "/isaacsim/camera/front/image_raw/compressed"
+  waypoint_topic: "/sim_nova/waypoint"
+  odom_topic: "/isaacsim/odom"
+  policy_path_topic: "/sim_nova/policy_path"
+  steered_waypoint_topic: "/sim_nova/steered_waypoint"
+  goal_topic: "/sim_nova/next_goal"
+  reached_goal_topic: "/sim_nova/reached_goal"
+  sampled_actions_topic: "/sim_nova/sampled_actions"
+  vel_topic: "/isaacsim/cmd_vel"
+  overlay_topic: "/sim_nova/path_overlay"
+  robot_radius: 0.5
+# general configs
+img_w: 1280
+img_h: 720
+shrink_w: 640
+shrink_h: 480
+# observation rate for the robot
 frame_rate: 15
+controller_rate: 10
+cam_matrix: "tf.json"

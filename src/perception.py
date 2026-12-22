@@ -8,14 +8,9 @@ from torchvision import transforms
 import matplotlib.pyplot as plt
 from scipy.interpolate import griddata
 from matplotlib.colors import ListedColormap
-try:
-    from utils.image_utils import load_calibration, clean_2d, project_clip, draw_polyline, BGR_color_dict
-    from utils.image_utils import RGB_color_dict
-    from utils.gemini_utils import parse_segmentation_masks
-except ImportError:
-    from .utils.image_utils import load_calibration, clean_2d, project_clip, draw_polyline, BGR_color_dict
-    from .utils.image_utils import RGB_color_dict
-    from .utils.gemini_utils import parse_segmentation_masks
+from utils.image_utils import load_calibration, clean_2d, project_clip, draw_polyline, BGR_color_dict
+from utils.image_utils import RGB_color_dict
+from utils.gemini_utils import parse_segmentation_masks
 
 from moge.model.v2 import MoGeModel
 
@@ -74,7 +69,7 @@ class PerceptionModule:
             self.depth_model = AutoModelForDepthEstimation.from_pretrained(depth_checkpoint).to(self.device)
         elif depth_model == "moge":
             # load depth estimation processor and model
-            depth_checkpoint = "Ruicheng/moge-2-vitb-normal"
+            depth_checkpoint = "microsoft/moge-2-vitb-normal"
             self.logger.info(f"... Setting up depth checkpoint {depth_checkpoint}")
             self.depth_processor = transforms.ToTensor()
             self.depth_model = MoGeModel.from_pretrained(depth_checkpoint).to(self.device)
@@ -706,9 +701,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     
     program_start_time = time.time()
-    # KALONJI this is your original load functions:
-    # intrinsic_matrix, extrinsic_matrix = extract_blender_camera_matrices(args.intrinsic_matrix, args.gt_path)
-    # extrinsic_matrix = np.concatenate((extrinsic_matrix, np.array([[0, 0, 0, 1]])), axis=0)  # Convert to 4x4 homogeneous matrix
+
     intrinsic_matrix, dist, T_base_from_cam = load_calibration(args.intrinsic_matrix, mode='spot')
     print("Loading ground truth segmentation and depth maps...")
     segmentation, depth = None, None
@@ -723,6 +716,5 @@ if __name__ == "__main__":
 
     single_image_test(intrinsic_matrix, T_base_from_cam, dist, args.image_path,
                       segmentation, depth)
-    # single_image_test(intrinsic_matrix, extrinsic_matrix, 1000, args.image_path, segmentation, depth)
 
     print(f"Total execution time: {time.time() - program_start_time:.2f} seconds")

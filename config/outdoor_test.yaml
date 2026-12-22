@@ -6,7 +6,7 @@ planning_node:
   goal_loc : [25.0, 25.0]
 
   publish_outputs: false
-  publish_motors: false
+  vel_topic: "/dont_publish"
   frame_id: "map"
   map_version: "synthetic-detour-v1"
 

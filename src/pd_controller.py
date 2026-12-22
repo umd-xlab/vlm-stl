@@ -1,35 +1,26 @@
-"""
-pd_controller.py
-simple pd controller taken from the flownav repo, see:
-https://github.com/utn-air/flownav/blob/main/deployment/src/pd_controller.py
-
-"""
 import numpy as np
 import yaml
 from typing import Tuple
 import argparse
+import time
+from pathlib import Path
 
 # ROS2
 import rclpy
+from rclpy.clock import JumpThreshold
+from rclpy.duration import Duration
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from std_msgs.msg import Float32MultiArray, Bool
 from rclpy.qos import QoSProfile
 from rclpy.qos import QoSReliabilityPolicy, QoSHistoryPolicy
 
-from topic_names import WAYPOINT_TOPIC, REACHED_GOAL_TOPIC, VEL_TOPIC
-from ros_data import ROSData
-from utils.image_utils import clip_angle
-
-WAYPOINT_TIMEOUT = 1  # seconds
-
-
-# GLOBALS
-vel_msg = Twist()
-waypoint = ROSData(WAYPOINT_TIMEOUT, name="waypoint")
-reached_goal = False
-reverse_mode = False
-current_yaw = None
+def clip_angle(theta) -> float:
+    """Clip angle to [-pi, pi]"""
+    theta %= 2 * np.pi
+    if -np.pi < theta < np.pi:
+        return theta
+    return theta - 2 * np.pi
 
 def pd_controller(waypoint: np.ndarray, max_v, max_w, dt, eps=1e-8) -> Tuple[float]:
     """PD controller for the robot"""
@@ -41,7 +32,7 @@ def pd_controller(waypoint: np.ndarray, max_v, max_w, dt, eps=1e-8) -> Tuple[flo
         dx, dy = waypoint
     else:
         dx, dy, hx, hy = waypoint
-    # print(f"dx: {dx}, dy: {dy}")
+        print(f"dx: {dx}, dy: {dy}")
     # this controller only uses the predicted heading if dx and dy are near zero
     if len(waypoint) == 4 and np.abs(dx) < eps and np.abs(dy) < eps:
         v = 0
@@ -52,83 +43,207 @@ def pd_controller(waypoint: np.ndarray, max_v, max_w, dt, eps=1e-8) -> Tuple[flo
     else:
         v = dx / dt
         w = np.arctan(dy / dx) / dt
-    # print(f"before clipping v: {v}, w: {w}")
+    print(f"before clipping v: {v:.3f}, w: {w:.3f}")
     v = np.clip(v, 0, max_v)
     w = np.clip(w, -max_w, max_w)
     return v, w
 
+class ROSData:
+    def __init__(self, timeout: int = 3, queue_size: int = 1, name: str = "", now=None):
+        self.timeout = timeout
+        self.now = now or time.monotonic
+        self.last_time_received = None
+        self.queue_size = queue_size
+        self.data = None
+        self.name = name
+        self.phantom = False
+
+    def get(self):
+        return self.data
+
+    def clear(self):
+        self.data = None
+        self.last_time_received = None
+
+    def set(self, data):
+        current_time = self.now()
+
+        time_waited = float('inf')
+        if self.last_time_received is not None:
+            # Update time_waited with the actual time waited, otherwise stick to a huge value. This resets the data
+            time_waited = current_time - self.last_time_received
+
+        if time_waited < 0:
+            self.clear()
+        if self.queue_size == 1:
+            self.data = data
+        else:
+            if self.data is None or time_waited > self.timeout:  # Reset queue if timeout
+                self.data = []
+            if len(self.data) == self.queue_size:
+                self.data.pop(0)
+            self.data.append(data)
+        self.last_time_received = current_time
+
+    def is_valid(self, verbose: bool = False):
+        current_time = self.now()
+
+        time_waited = float('inf')
+        if self.last_time_received is not None:
+            # Update time_waited with the actual time waited, otherwise stick to a huge value. This resets the data
+            time_waited = current_time - self.last_time_received
+
+        if time_waited < 0:
+            self.clear()
+        valid = 0 <= time_waited < self.timeout
+        if self.queue_size > 1:
+            valid = valid and len(self.data) == self.queue_size
+        if verbose and not valid:
+            print(f"Not receiving {self.name} data for {time_waited:.2f} seconds (timeout: {self.timeout} seconds)")
+        return valid
+
 class PDControllerNode(Node):
-    def __init__(self, args):
+    """Convert incoming waypoints into velocity commands published over ROS 2.
+
+    Adapted from the FlowNav deployment controller at
+    https://github.com/utn-air/flownav/blob/main/deployment/src/pd_controller.py
+    """
+
+    def __init__(self, config_path: str, robot_name: str, default_dt:float=0.0,
+                 waypoint_timeout: float = 5.0):
         super().__init__("pd_controller")
         self.vel_msg = Twist()
-        self.waypoint = ROSData(WAYPOINT_TIMEOUT, name="waypoint")
+        self.waypoint = ROSData(waypoint_timeout, name="waypoint", now=lambda: self.get_clock().now().nanoseconds * 1e-9)
         self.reached_goal = False
-        self.reverse_mode = False
-        self.args = args
-        # CONSTS
-        config_path = args.config
+        self.robot_name = robot_name
         with open(config_path, "r") as f:
-            robot_config = yaml.safe_load(f)
-        self.rate = robot_config["frame_rate"]
-
-        robot_config = robot_config[args.robot]
+            deploy_config = yaml.safe_load(f)
+        self.rate = deploy_config.get("controller_rate")
+        robot_config = deploy_config[robot_name]
+        print(f"using robot config for: {robot_name}")
         self.max_v = robot_config["max_v"]
         self.max_w = robot_config["max_w"]
+        print("maxv:", self.max_v, "maxw", self.max_w)
 
-        self.dt = 1 / self.rate
+        # ROS Topics
+        IMAGE_TOPIC = robot_config['image_topic']
+        print(f"IMAGE_TOPIC: {IMAGE_TOPIC}")
+        WAYPOINT_TOPIC = robot_config['waypoint_topic']
+        REACHED_GOAL_TOPIC = robot_config['reached_goal_topic']
+        VEL_TOPIC = robot_config['vel_topic']
+        print("VEL_TOPIC", VEL_TOPIC)
+        print("subscribing to WAYPOINT_TOPIC", WAYPOINT_TOPIC)
+        if default_dt > 0:  # how long is the controller expected to reach next waypoint
+            self.dt = default_dt
+        else:
+            self.dt = 1 / self.rate
+        self.get_logger().info(f"setting dt value of controller to {self.dt}")
+        self.get_logger().info(
+            f"setting waypoint timeout to {waypoint_timeout:.2f} seconds"
+        )
 
-        self.waypoint_sub = self.create_subscription(Float32MultiArray, 
-                                                     WAYPOINT_TOPIC, 
-                                                     self.callback_drive, 
+        self.waypoint_sub = self.create_subscription(Float32MultiArray,
+                                                     WAYPOINT_TOPIC,
+                                                     self.callback_drive,
                                                      qos_profile = QoSProfile(reliability=QoSReliabilityPolicy.RELIABLE,
                                                                               history=QoSHistoryPolicy.KEEP_LAST,
                                                                               depth=10))
-        self.reached_goal_sub = self.create_subscription(Bool, 
-                                                         REACHED_GOAL_TOPIC, 
-                                                         self.callback_reached_goal, 
+        self.reached_goal_sub = self.create_subscription(Bool,
+                                                         REACHED_GOAL_TOPIC,
+                                                         self.callback_reached_goal,
                                                          10)
-        self.vel_out = self.create_publisher(Twist, 
+        self.vel_out = self.create_publisher(Twist,
                                              VEL_TOPIC,
                                              10)
 
-        self.timer = self.create_timer(1.0 / self.rate, self.timer_callback)
+        self.timer = self.create_timer(
+            1.0 / self.rate,
+            self.timer_callback,
+            clock=self.get_clock(),
+        )
+        # Source switches/backward jumps invalidate receipt ages and cached motion.
+        self._clock_reset_pending = False
+        self._clock_jump_handle = self.get_clock().create_jump_callback(
+            JumpThreshold(min_forward=None, min_backward=Duration(nanoseconds=-1), on_clock_change=True),
+            post_callback=self._on_clock_jump,
+        )
         self.get_logger().info("Registered with master node. Waiting for waypoints...")
+
+    def _on_clock_jump(self, _jump):
+        # Keep the clock callback nonblocking; the next controller callback resets state.
+        self._clock_reset_pending = True
+
+    def _apply_clock_reset(self):
+        if self._clock_reset_pending:
+            self._clock_reset_pending = False
+            self.waypoint.clear()
+            self.publish_zero()
+            self.get_logger().warning(
+                "ROS clock jumped backward or switched time sources. "
+                "Cleared the cached waypoint and published zero velocity."
+            )
 
     def callback_drive(self, waypoint_msg: Float32MultiArray):
         """Callback function for the waypoint subscriber"""
+        self._apply_clock_reset()
         self.get_logger().info("Setting waypoint")
         self.waypoint.set(waypoint_msg.data)
+
+    def publish_zero(self):
+        """Clear and publish zero vel commands"""
+        self.vel_msg = Twist()
+        self.vel_out.publish(self.vel_msg)
 
     def callback_reached_goal(self, reached_goal_msg: Bool):
         """Callback function for the reached goal subscriber"""
         self.reached_goal = reached_goal_msg.data
 
     def timer_callback(self):
+        self._apply_clock_reset()
         if self.reached_goal:
             self.vel_out.publish(self.vel_msg)
             self.get_logger().info("Reached goal! Stopping...")
             rclpy.shutdown()
             return
-        
+
         if self.waypoint.is_valid(verbose=True):
             v, w = pd_controller(self.waypoint.get(), self.max_v, self.max_w, self.dt, eps=1e-8)
-            if self.reverse_mode:
-                v *= -1
             self.vel_msg.linear.x = v
             self.vel_msg.angular.z = w
-            self.get_logger().info(f"Publishing new velocity: {v}, {w}")
+            self.get_logger().info(f"Publishing new velocity: {v:.3f}, {w:.3f}")
+        else:
+            self.vel_msg = Twist() # no velocity
+            self.waypoint.clear()
         self.vel_out.publish(self.vel_msg)
 
 def main():
-    parser = argparse.ArgumentParser(description="Run the Path Manager")
-    parser.add_argument("-r", "--robot", type=str, help="Robot Name", default="ghost")
-    parser.add_argument("-c", "--config", type=str, help="config path",
-                        default="../config/robot.yaml")
-    args = parser.parse_args()
+    parser = argparse.ArgumentParser(description="Run the PD Controller")
+    parser.add_argument("-r", "--robot", type=str, help="Robot Name",
+                        default="ghost")
+    parser.add_argument("--config", type=str, help="yaml config file",
+                        default=str(Path(__file__).resolve().parents[1] / "config" / "robot.yaml"))
+    parser.add_argument("--dt", type=float, help="dt for pd controller",
+                        default=1.5)
+    parser.add_argument(
+        "--waypoint-timeout",
+        type=float,
+        default=5.0,
+        help=(
+            "seconds to retain the latest waypoint while waiting for the next "
+            "inference result"
+        ),
+    )
+    args, ros_args = parser.parse_known_args()
+    if ros_args and ros_args[0] != "--ros-args":
+        parser.error(f"Unrecognized arguments: {ros_args}")
     print("robot name: ", args.robot)
-    print("config path: ", args.config)
-    rclpy.init()
-    pd_controller_node = PDControllerNode(args)
+    rclpy.init(args=ros_args)
+    pd_controller_node = PDControllerNode(
+        robot_name=args.robot,
+        config_path=args.config,
+        default_dt=args.dt,
+        waypoint_timeout=args.waypoint_timeout,
+    )
     try:
         rclpy.spin(pd_controller_node)
     except KeyboardInterrupt:
