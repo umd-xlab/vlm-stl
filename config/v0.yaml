@@ -1,12 +1,15 @@
 planning_node: 
   demo_costmap: true
+  odom_topic: "/odom_lidar"
+  image_topic: "/camera/color/image_raw"
+  depth_image_topic: "/camera/depth/image_raw"
   image_path: null
   save_path: null
   curr_loc : [2.5, 5.0]
   goal_loc : [25.0, 25.0]
 
   publish_outputs: false
-  publish_motors: false
+  vel_topic: "/dont_publish"
   frame_id: "map"
   map_version: "synthetic-detour-v1"
 

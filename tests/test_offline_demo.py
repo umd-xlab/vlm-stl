@@ -1,10 +1,18 @@
 import json
+from math import dist
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
 
-from src.offline_demo import run_demo
-from src.rrt_planner import PlannerStatus
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from offline_demo import run_demo
+from rrt_planner import PlannerStatus
 
 
 def test_demo_keeps_route_out_of_state_and_writes_trace_and_plot(tmp_path):
+    """Verify the demo writes a route trace and plot while keeping the route out of robot state."""
     state, result, trace_path, plot_path = run_demo(tmp_path)
 
     # The planner output belongs to the coordinator, separate from robot state.
@@ -19,7 +27,7 @@ def test_demo_keeps_route_out_of_state_and_writes_trace_and_plot(tmp_path):
     assert state.current_pose is not None
     assert state.current_pose.as_point() == (2.5, 5.0)
     assert state.goal_pose is not None
-    assert state.goal_pose.as_point() == (25.0, 25.0)
+    assert dist(state.goal_pose.as_point(), (25.0, 25.0)) < 1e-9
     assert state.current_observation is not None
     assert state.current_observation.top_down_costmap is not None
     assert state.current_observation.top_down_costmap.shape == (30, 30)
@@ -56,3 +64,11 @@ def test_demo_keeps_route_out_of_state_and_writes_trace_and_plot(tmp_path):
     assert [(point["x"], point["y"]) for point in trace["waypoints"]] == [
         (sample["x"], sample["y"]) for sample in samples
     ]
+
+
+if __name__ == "__main__":
+    tmp_dir = Path(__file__).resolve().parent / "tmp"
+    tmp_dir.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=tmp_dir) as output_dir:
+        test_demo_keeps_route_out_of_state_and_writes_trace_and_plot(output_dir)
+    print("Offline demo test passed.")

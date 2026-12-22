@@ -9,6 +9,7 @@ from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 import math
 import numpy as np
 import os
+from pathlib import Path
 
 import cv2
 from cv_bridge import CvBridge, CvBridgeError
@@ -17,268 +18,88 @@ from geometry_msgs.msg import Twist, PointStamped, Point, PoseArray, PoseStamped
 from nav_msgs.msg import OccupancyGrid, Odometry, GridCells
 from sensor_msgs.msg import LaserScan, CompressedImage, NavSatFix, Image
 import torch
-
-import copy
 import time
-import matplotlib.pyplot as plt
-import matplotlib.colors as mcolors
-
-from concurrent.futures import ProcessPoolExecutor
-from scipy.spatial import KDTree
 from threading import Condition, Lock
 
-try:
-    from utils.odometry_utils import *
-    from perception import PerceptionModule
-    from robot_state import Pose2D, RobotState, Velocity2D, observation_from_perception
-    from rrt_planner import RRTPlanner
-    from utils.image_utils import load_calibration
-except ImportError:
-    from .utils.odometry_utils import *
-    from .perception import PerceptionModule
-    from .robot_state import Pose2D, RobotState, Velocity2D, observation_from_perception
-    from .rrt_planner import RRTPlanner
-    from .utils.image_utils import load_calibration
-import matplotlib.pyplot as plt
+from utils.odometry_utils import (
+    euler_from_quaternion,
+    motion,
+    odom_traj_to_robot,
+    polar_to_cartesian,
+    quaternion_from_euler,
+    transform_to_odom,
+)
+from utils.image_utils import load_calibration
 
-try:
-    from offline_demo import get_synthetic_costmap
-    from planner_config import load_planner_config
-except ImportError:
-    from .offline_demo import get_synthetic_costmap
-    from .planner_config import load_planner_config
+from park_kuipers_controller import (
+    EgoPolar,
+    ParkKuipersController,
+    ParkKuipersControllerSettings,
+)
+from perception import PerceptionModule
+from robot_state import Pose2D, RobotState, Velocity2D, observation_from_perception
+from rrt_planner import RRTPlanner
+from offline_demo import get_synthetic_costmap
+from planner_config import load_planner_config
 
 import argparse
 
 
-class ControlLawSettings:
-    # (self, K1=1.2, K2=1, BETA=0.4, LAMBDA=2, V_MAX=0.8, V_MIN=0.0, R_THRESH=0.05):
-    def __init__(self, K1=1, K2=3, BETA=1, LAMBDA=1, V_MAX=1.0, V_MIN=0.0, R_THRESH=0.05):
-        self.m_K1 = K1
-        self.m_K2 = K2
-        self.m_BETA = BETA
-        self.m_LAMBDA = LAMBDA
-        self.m_V_MAX = V_MAX
-        self.m_V_MIN = V_MIN
-        self.m_R_THRESH = R_THRESH
-
-
-class ControlLaw:
-    def __init__(self, settings=ControlLawSettings()):
-        self.settings = settings
-
-    @staticmethod
-    def mod(x, y):
-        m = x - y * math.floor(x / y)
-        if y > 0:
-            if m >= y:
-                return 0
-            if m < 0:
-                if y + m == y:
-                    return 0
-                else:
-                    return y + m
-        else:
-            if m <= y:
-                return 0
-            if m > 0:
-                if y + m == y:
-                    return 0
-                else:
-                    return y + m
-        return m
-
-    def update_k1_k2(self, k1, k2):
-        self.settings.m_K1 = k1
-        self.settings.m_K2 = k2
-
-    def wrap_pos_neg_pi(self, angle):
-        return self.mod(angle + math.pi, 2 * math.pi) - math.pi
-
-    def get_ego_distance(self, current_pose, current_goal_pose):
-        dx = current_goal_pose.position.x - current_pose.pose.pose.position.x
-        dy = current_goal_pose.position.y - current_pose.pose.pose.position.y
-        return math.sqrt(dx**2 + dy**2)
-
-    def convert_to_egopolar(self, current_state, current_goal_pose):
-        """
-        Converts a goal position from Cartesian coordinates (in the odom frame) to egocentric polar coordinates (in the robot's frame).
-        ego: from the perspective of the robot (self)
-        polar: using polar coordinates like distance/radius and angle/heading
-        
-
-        Inputs:
-        current_state: The current position and orientation of the robot in the world frame (as a list [x, y, yaw]).
-        current_goal_pose: The goal position and orientation in the world frame (as a Pose object).
-
-        Outputs:
-        coords: An instance of EgoPolar that contains the goal's position in the robot's frame.
-        """
-        coords = EgoPolar()
-        
-        # Compute the difference in x and y between the current state and the goal
-        dx = float(current_goal_pose.position.x) - float(current_state[0])
-        dy = float(current_goal_pose.position.y) - float(current_state[1])
-        
-        # Compute the heading to the goal
-        obs_heading = math.atan2(dy, dx)
-        current_yaw = float(current_state[2])
-        
-        # Convert quaternion orientation of the goal to yaw angle
-        goal_yaw = euler_from_quaternion([
-            float(current_goal_pose.orientation.x),
-            float(current_goal_pose.orientation.y),
-            float(current_goal_pose.orientation.z),
-            float(current_goal_pose.orientation.w)
-        ])[2]
-        
-        # Calculate the polar coordinates relative to the robot
-        coords.r = math.sqrt(dx**2 + dy**2)
-        coords.delta = self.wrap_pos_neg_pi(current_yaw - obs_heading)
-        coords.theta = self.wrap_pos_neg_pi(goal_yaw - obs_heading)
-
-        return coords
-    
-    def convert_from_egopolar(self, current_state, current_goal_coords):
-        """
-        Converts a goal position from egocentric polar coordinates (relative to the robot's frame) back to Cartesian coordinates (in the odom frame).
-
-        Inputs:
-        current_state: The current position and orientation of the robot in the world frame (as a list [x, y, yaw]).
-        current_goal_coords: The goal position in egocentric polar coordinates (as an EgoPolar object).
-
-        Outputs:
-        current_goal_pose: The goal's position and orientation in Cartesian coordinates (as a Pose object).
-        """
-        
-        current_yaw = float(current_state[2])
-
-        current_goal_pose = Pose()
-        
-        # Calculate the Cartesian x, y position from polar coordinates
-        current_goal_pose.position.x = float(current_state[0]) + float(current_goal_coords.r) * math.cos(current_yaw - float(current_goal_coords.delta))
-        current_goal_pose.position.y = float(current_state[1]) + float(current_goal_coords.r) * math.sin(current_yaw - float(current_goal_coords.delta))
-        current_goal_pose.position.z = 0.0  # Assuming the goal is in the 2D plane
-
-        # Calculate the quaternion orientation from yaw angles
-        quaternion = quaternion_from_euler(0, 0, current_yaw - float(current_goal_coords.delta) + float(current_goal_coords.theta))
-        current_goal_pose.orientation.x = float(quaternion[0])
-        current_goal_pose.orientation.y = float(quaternion[1])
-        current_goal_pose.orientation.z = float(quaternion[2])
-        current_goal_pose.orientation.w = float(quaternion[3])
-
-        return current_goal_pose
-    
-
-    def get_kappa(self, current_ego_goal, k1, k2):
-        kappa = (-1 / current_ego_goal.r) * (
-            k2 * (current_ego_goal.delta - math.atan(-1 * k1 * current_ego_goal.theta)) +
-            (1 + k1 / (1 + k1**2 * current_ego_goal.theta**2)) * math.sin(current_ego_goal.delta)
-        )
-        return kappa
-
-    def get_linear_vel(self, kappa, current_ego_goal, vMax):
-        lin_vel = min(self.settings.m_V_MAX / self.settings.m_R_THRESH * current_ego_goal.r,
-                      self.settings.m_V_MAX / (1 + self.settings.m_BETA * abs(kappa)**self.settings.m_LAMBDA)) #original
-        # lin_vel= self.settings.m_V_MAX / (1 + self.settings.m_BETA * abs(kappa)**self.settings.m_LAMBDA)
-
-        if self.settings.m_V_MIN < lin_vel < 0.00:
-            lin_vel = self.settings.m_V_MIN
-
-        return lin_vel
-
-    @staticmethod
-    def calc_sigmoid(time_tau):
-        sigma = 1.02040816 * (1 / (1 + math.exp(-9.2 * (time_tau - 0.5))) - 0.01)
-        if sigma > 1:
-            sigma = 1
-        elif sigma < 0:
-            sigma = 0
-        return sigma
-    
-    def get_velocity_command(self, state, goal, vMax, k1=None, k2=None):
-        if k1 is None:
-            k1 = self.settings.m_K1
-        if k2 is None:
-            k2 = self.settings.m_K2
-        if vMax is None:
-            vMax = self.settings.m_V_MAX
-
-        #get intermediate goal coord to polar coord w.r.t. robot
-        goal_coords = self.convert_to_egopolar(state, goal)
-        return self._get_velocity_command(goal_coords, k1, k2, vMax)
-
-
-    def _get_velocity_command(self, goal_coords, k1, k2, vMax):
-        cmd_vel = Twist()
-        kappa = self.get_kappa(goal_coords, k1, k2)
-        cmd_vel.linear.x = self.get_linear_vel(kappa, goal_coords, vMax)
-        cmd_vel.angular.z = kappa * cmd_vel.linear.x
-
-        R_SPEED_LIMIT = self.settings.m_V_MAX - 0.1  # Assuming R_SPEED_LIMIT is equal to V_MAX
-
-        if abs(cmd_vel.angular.z) > R_SPEED_LIMIT:
-            cmd_vel.angular.z = math.copysign(R_SPEED_LIMIT, cmd_vel.angular.z)
-            cmd_vel.linear.x = cmd_vel.angular.z / kappa
-
-        return cmd_vel
-
-
 class VLM_STL_Planner(Node):
+    """ROS planner adapted from BehAV, with local RRT and perception integration.
+
+    https://github.com/GAMMA-UMD-Outdoor-Navigation/BehAV/blob/main/planning/behav-planner.py
+    """
 
     def __init__(self, config=None, offline=False, goal_radius=None, goal_theta=None, goal_delta=None):
+        """ROS setup and controller defaults adapted from BehAV."""
 
         super().__init__('VLM_STL_planner') 
 
         config = config or load_planner_config()
         planning_config = config["planning_node"]
         perception_config = config["perception_node"]
+        self.offline = offline
 
-        self.qos_profile  = QoSProfile(
-                                        reliability=QoSReliabilityPolicy.BEST_EFFORT,
-                                        history=QoSHistoryPolicy.KEEP_LAST,  
-                                        depth=10  
-                                        )
+        self.qos_profile_best = QoSProfile(reliability=QoSReliabilityPolicy.BEST_EFFORT,
+                                           history=QoSHistoryPolicy.KEEP_LAST,
+                                           depth=10)
 
-        self.qos_profile_intensity  = QoSProfile(
-                                                reliability=QoSReliabilityPolicy.RELIABLE,
-                                                history=QoSHistoryPolicy.KEEP_LAST,  
-                                                depth=10  
-                                                )
-        
-        #Run this service call inside ghost to set the robot to autonomous
-        # ros2 service call /ensure_mode ghost_manager_interfaces/EnsureMode "{field: control_mode, valdes: 170}"
+        self.qos_profile_reliable = QoSProfile(reliability=QoSReliabilityPolicy.RELIABLE,
+                                               history=QoSHistoryPolicy.KEEP_LAST,
+                                               depth=10)
 
-        # self.ghost_init = GhostInit()
-        # self.config = Config()
-
-        # k1 = 0 reduces the controller to pure waypointfollowing, while k1 >> 0 offers extreme scenario of pose-following where theta is reduced much faster than r
-        # K1=1.2, K2=1, BETA=0.4, LAMBDA=2, V_MAX=0.8, V_MIN=0.0, R_THRESH=0.05
-
-        self.settings = ControlLawSettings(K1=1.2, K2=1, BETA=0.4, LAMBDA=2, R_THRESH=0.05, V_MAX=0.8, V_MIN=0.0)
-        self.control_law = ControlLaw(self.settings)
+        self.settings = ParkKuipersControllerSettings(K1=1.2, K2=1, BETA=0.4, LAMBDA=2, R_THRESH=0.05, V_MAX=0.8, V_MIN=0.0)
+        self.controller = ParkKuipersController(self.settings)
 
         self.odom_condition = Condition()
         self.odom_msg = None
 
-        self.sub_odom = self.create_subscription(Odometry, '/odom_lidar', self.assignOdomCoords,self.qos_profile)
+        odom_topic = planning_config.get("odom_topic", "/odom_lidar")
+        image_topic = planning_config.get("image_topic", "/camera/color/image_raw")
+        depth_image_topic = planning_config.get("depth_image_topic", "/camera/depth/image_raw")
+        print(f"Planner input topics (odometry={odom_topic}, RGB={image_topic}, depth={depth_image_topic})")
+        self.sub_odom = self.create_subscription(Odometry, odom_topic, self.assignOdomCoords, self.qos_profile_best)
         # self.scan_subscriber = self.create_subscription(LaserScan,'/scan', self.scan_callback, self.qos_profile)
 
-        self.sub_odom = self.create_subscription(Odometry, '/odom', self.assignOdomCoords,self.qos_profile)
+        # self.sub_odom = self.create_subscription(Odometry, '/odom', self.assignOdomCoords, self.qos_profile_best)
         # self.sub_cost_map = self.create_subscription(GridCells, '/costmap_translator/obstacles', self.config.occupancy_map_callback,self.qos_profile)
 
-        self.subscription = self.create_subscription(Image,'/camera/color/image_raw', self.image_callback, 10)
-        self.depth_subscription = self.create_subscription(Image,'/camera/depth/image_raw', self.depth_image_callback, 10)
+        image_type = CompressedImage if "compressed" in image_topic.lower() else Image
+        depth_image_type = CompressedImage if "compressed" in depth_image_topic.lower() else Image
+        self.subscription = self.create_subscription(
+            image_type, image_topic, self.image_callback, self.qos_profile_best
+        )
+        self.depth_subscription = self.create_subscription(
+            depth_image_type, depth_image_topic, self.depth_image_callback, self.qos_profile_best
+        )
         # Publisher for combined overlaid image
         self.behav_costmap_publisher = self.create_publisher(Image, '/behav_costmap', 10)
         self.traj_image_pub = self.create_publisher(Image, '/traj_marked_image', 10)
 
-        if planning_config.get("publish_motors", False):
-            self.pub = self.create_publisher(Twist, '/mcu/command/manual_twist', 10)
-            print("Publishing to cmd_vel")
-        else:
-            self.pub = self.create_publisher(Twist, "/dont_publish", 1)
-            print("Not publishing!")
+        vel_topic = planning_config["vel_topic"]
+        self.pub = self.create_publisher(Twist, vel_topic, 10)
+        print(f"Publishing velocity commands to {vel_topic}")
 
         self.max_speed = 0.8  # [m/s]
 
@@ -310,7 +131,7 @@ class VLM_STL_Planner(Node):
 
         self.final_goal_pose = Pose()
 
-        print("torch.cuda.is_available()",torch.cuda.is_available())
+        # print("torch.cuda.is_available()",torch.cuda.is_available())
         if goal_radius is None:
             current = np.asarray(planning_config["curr_loc"], dtype=float)
             goal = np.asarray(planning_config["goal_loc"], dtype=float)
@@ -356,6 +177,7 @@ class VLM_STL_Planner(Node):
         # Behav image costmap params
         # Initialize a CvBridge to convert ROS images to OpenCV images
         self.received_img_once = False
+        self.completed_inferences = 0
         self.bridge = CvBridge()
         self.img_h, self.img_w = None, None
         
@@ -369,7 +191,7 @@ class VLM_STL_Planner(Node):
 
         #traj projection params
         # TODO: make a ros param
-        self.config_file = "config/tf.json"
+        self.config_file = str(Path(__file__).resolve().parents[1] / "config" / "tf.json")
         self.intrinsic_matrix, self.dist, self.T_cam_from_base = load_calibration(self.config_file)
 
         # self.Projection_Matrix = [[607.175048828125, 0.0, 322.55340576171875, 0.0], [0.0, 607.222900390625, 248.86021423339844, 0.0], [0.0, 0.0, 1.0, 0.0]] # realsense lidar camera L515
@@ -397,28 +219,50 @@ class VLM_STL_Planner(Node):
         self.plan_period = 1.0
 
     def wait_for_odom(self):
+        """From BehAV."""
         # Wait for the odom message
         while not self.received_odom_once and rclpy.ok():
             rclpy.spin_once(self, timeout_sec=0.1)
 
     def wait_for_img(self):
+        """From BehAV."""
         # Wait for the odom message
         while not self.received_img_once and rclpy.ok():
             rclpy.spin_once(self, timeout_sec=0.1)
         
     def run(self):
-        # self.wait_for_odom()
-        self.wait_for_img()
-        self.get_logger().info("Odom message received, starting main loop.")
+        """ROS spin loop adapted from BehAV."""
+        self.get_logger().info("wait_for_odom...")
+        self.wait_for_odom()
+        self.get_logger().info("odom received")
 
+        self.get_logger().info("wait_for_img...")
+        self.wait_for_img()
+        self.get_logger().info("img received")
+
+        self.get_logger().info("Starting main loop.")
+
+        window_start = time.monotonic()
+        window_iterations = 0
+        self.completed_inferences = 0
         while rclpy.ok():
             rclpy.spin_once(self, timeout_sec=0)  # Process incoming messages
             self.main_loop()
+            window_iterations += 1
+            now = time.monotonic()
+            elapsed = now - window_start
+            if elapsed >= 1.0:
+                self.get_logger().info(
+                    f"Planner loop: {window_iterations / elapsed:.1f} Hz, "
+                    f"image inference: {self.completed_inferences / elapsed:.1f} Hz"
+                )
+                window_start = now
+                window_iterations = 0
+                self.completed_inferences = 0
 
     def main_loop(self):
+        """Readiness, goal-stop, and publish logic adapted from BehAV."""
 
-        loop_start_time = time.time()
-        
         if self.received_odom_once and not self.received_final_goal_odom:
             self.goal_to_odom_pose()
             self.received_final_goal_odom = True
@@ -442,10 +286,6 @@ class VLM_STL_Planner(Node):
         else:
             print(" -- Waiting for odom to intialize -- ")
             time.sleep(1)
-
-        loop_end_time = time.time()
-        tot_inference_time = loop_end_time - loop_start_time
-        print("--- Total inference rate per cycle ---", (1/tot_inference_time))
 
     def update_route_plan(self):
         now = time.time()
@@ -477,7 +317,7 @@ class VLM_STL_Planner(Node):
         goal.position.z = 0.0
         goal.orientation.w = 1.0
         state = np.array([self.x, self.y, self.th])
-        cmd_vel = self.control_law.get_velocity_command(state, goal, self.settings.m_V_MAX)
+        cmd_vel = self.controller.get_velocity_command(state, goal, self.settings.V_MAX)
         self.speed.linear.x = cmd_vel.linear.x
         self.speed.angular.z = cmd_vel.angular.z
 
@@ -495,6 +335,7 @@ class VLM_STL_Planner(Node):
 
     # TODO: Modify to 
     def sim_trajectory(self, r, delta, theta, vMax, time_horizon):
+        """From BehAV."""
 
 
         with self.pose_mutex:
@@ -513,7 +354,7 @@ class VLM_STL_Planner(Node):
 
         # Convert goal to odom coordinates (remains static)
         sim_goal = EgoPolar(r=r, delta=delta, theta=theta)
-        current_goal = self.control_law.convert_from_egopolar(state, sim_goal)
+        current_goal = self.controller.convert_from_egopolar(state, sim_goal)
 
         # Initialize arrays for control inputs
         control_inputs = np.zeros((num_steps, 2))  # Each row will be [v, omega]
@@ -521,7 +362,7 @@ class VLM_STL_Planner(Node):
         # Precompute control inputs for all time steps
         for i in range(num_steps):
             # Compute velocity command based on the current state
-            sim_cmd_vel = self.control_law.get_velocity_command(state, current_goal, vMax)
+            sim_cmd_vel = self.controller.get_velocity_command(state, current_goal, vMax)
             control_inputs[i, :] = [sim_cmd_vel.linear.x, sim_cmd_vel.angular.z]
 
             # Update state using the motion model (dynamic update for control inputs)
@@ -546,9 +387,11 @@ class VLM_STL_Planner(Node):
         return total_cost
        
     def get_yaw_from_quaternion(self, quaternion):
+        """From BehAV."""
         return euler_from_quaternion([quaternion.x, quaternion.y, quaternion.z, quaternion.w])[2]
 
     def quaternion_from_yaw(self, yaw):
+        """From BehAV."""
         return quaternion_from_euler(0, 0, yaw)
     
     def calculate_distance_and_angle(self, pose1, pose2, normalize):
@@ -562,6 +405,8 @@ class VLM_STL_Planner(Node):
         Returns:
         - distance: The Euclidean distance between the two poses.
         - delta_angle: The angle between the robot's heading (from pose1) and the direction to the goal.
+
+        From BehAV.
         """
         # Calculate the Euclidean distance
         dx = pose2.position.x - pose1.pose.pose.position.x
@@ -585,7 +430,7 @@ class VLM_STL_Planner(Node):
         goal_angle = math.atan2(dy, dx)
 
         # Calculate the delta angle (difference between robot's heading and the direction to the goal)
-        delta_angle = self.control_law.wrap_pos_neg_pi(robot_yaw - goal_angle)
+        delta_angle = self.controller.wrap_pos_neg_pi(robot_yaw - goal_angle)
         delta_angle_abs = math.fabs(delta_angle) #/math.pi #normalized between 0-1
 
         return distance, delta_angle_abs
@@ -593,6 +438,8 @@ class VLM_STL_Planner(Node):
     def calculate_total_distance_and_heading_error(self, trajectory, goal_pose):
         """
         Vectorized calculation of total distances and heading errors.
+
+        From BehAV.
         """
         trajectory = np.array(trajectory)
         
@@ -621,6 +468,7 @@ class VLM_STL_Planner(Node):
 
     # Callback for Odometry
     def assignOdomCoords(self, msg):
+        """Odometry bookkeeping adapted from BehAV."""
 
         # print("inside_odom")
         self.current_pose = msg
@@ -648,6 +496,7 @@ class VLM_STL_Planner(Node):
         self.received_odom_once = True
 
     def scan_callback(self, scan):
+        """From BehAV."""
         print('scan callback')
 
         if self.received_final_goal_odom:
@@ -669,16 +518,24 @@ class VLM_STL_Planner(Node):
         self.robot_state.update_observation(self.current_observation)
     
     def image_callback(self, msg, save_path=None):
+        """ROS image conversion and overlay publishing adapted from BehAV."""
         try:
             # Convert the ROS image message to OpenCV format and extract dimensions
-            cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='rgb8')
-            
-            start_time = time.time()
+            if isinstance(msg, CompressedImage):
+                cv_image = self.bridge.compressed_imgmsg_to_cv2(msg, desired_encoding='rgb8')
+            else:
+                cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='rgb8')
+
+            if self.offline:
+                self.create_robot_state_observation()
+                self.received_img_once = True
+                return
             
             if self.gt_depth_image is not None:
                 self.perception_module.process_image(cv_image, depth_gt=self.gt_depth_image)
             else:
                 self.perception_module.process_image(cv_image)
+            self.completed_inferences += 1
 
             self.create_robot_state_observation()  # Update the robot state with the new observation
 
@@ -697,10 +554,6 @@ class VLM_STL_Planner(Node):
                 ros_overlaid_image = self.bridge.cv2_to_imgmsg(overlaid_image, encoding='rgb8')
                 self.behav_costmap_publisher.publish(ros_overlaid_image)
 
-            # Log the inference time
-            end_time2 = time.time()
-            self.get_logger().info(f"CLIPSeg Model Inference Time: {(end_time2 - start_time):.4f} seconds")
-
             self.received_img_once = True
 
         except Exception as e:
@@ -709,12 +562,15 @@ class VLM_STL_Planner(Node):
     def depth_image_callback(self, msg):
         try:
             # Convert the ROS depth image message to OpenCV format
-            cv_depth_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
-            self.gt_depth_image = cv_depth_image
+            if isinstance(msg, CompressedImage):
+                self.gt_depth_image = self.bridge.compressed_imgmsg_to_cv2(msg, desired_encoding='passthrough')
+            else:
+                self.gt_depth_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
         except Exception as e:
             self.get_logger().error(f"Error processing depth image: {str(e)}")
     
     def convert_to_pose_stamped(self, new_coords):
+        """From BehAV."""
         # Convert the goal coordinates to a PoseStamped message
         pose = PoseStamped()
         pose.header.stamp = self.get_clock().now().to_msg()
@@ -726,6 +582,8 @@ class VLM_STL_Planner(Node):
     def goal_to_odom_pose(self):
         """
         Convert the goal pose from the robot frame to the odom frame and return it as an Odometry message.
+
+        Goal-frame transform adapted from BehAV.
         """
         # Goal position w.r.t. robot frame (polar coordinates to Cartesian)
         goalX_rob = self.goal_radius * math.cos(math.radians(self.goal_theta))
@@ -760,7 +618,7 @@ class VLM_STL_Planner(Node):
 
 if __name__ == '__main__':
     arg_parser = argparse.ArgumentParser(description='VLM-STL Planner Node')
-    arg_parser.add_argument('--config', type=str, default=None, help='Path to the YAML configuration file')
+    arg_parser.add_argument('--config', type=str, default="../config/sim_test.yaml", help='Path to the YAML configuration file')
     args = arg_parser.parse_args()
     config = load_planner_config(args.config)
     planning_config = config["planning_node"]
@@ -771,6 +629,7 @@ if __name__ == '__main__':
         image_path = planning_config.get("image_path")
         save_path = planning_config.get("save_path")
         if image_path and not planning_config.get("demo_costmap", False):
+            print(f"image_path: {image_path}, demo_costmap: {planning_config.get('demo_costmap')}")
             cv_image = cv2.imread(image_path)
             if cv_image is None:
                 raise FileNotFoundError(f"Error: Could not read image from {image_path}")
@@ -781,8 +640,10 @@ if __name__ == '__main__':
                     os.makedirs(output_dir, exist_ok=True)
             node.image_callback(img_msg, save_path=save_path)
         if planning_config.get("demo_costmap", False):
-            node.perception_module.assign_test_maps(get_synthetic_costmap())
+            print(f"demo_costmap: {planning_config.get('demo_costmap')}")
+            node.perception_module.assign_test_maps(get_synthetic_costmap(), node.class_costs)
         node.run()
+
     except KeyboardInterrupt:
         pass
     finally:
